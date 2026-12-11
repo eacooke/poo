@@ -137,6 +137,22 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(|x| x.as_str()).map(String::from)
 }
 
+/// Whether the MCP caller passed `approved_by_user: true` AND the user explicitly enabled
+/// `agents.mcp_allow_elevation` in config.toml.
+fn mcp_approved(ctx: &Ctx, a: &Value) -> bool {
+    ctx.cfg.agents.mcp_allow_elevation && a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn elevation_blocked(what: &str) -> Value {
+    json!({
+        "status": "elevation_disabled",
+        "message": format!(
+            "Refused: {} requires user elevation, and `agents.mcp_allow_elevation` is false. Run this from the CLI directly (or enable `agents.mcp_allow_elevation = true` in config.toml).",
+            what
+        ),
+    })
+}
+
 /// Filters from tool arguments. A bucket, tier or size that does not parse is a usage error
 /// naming the valid values, never a silent "match everything".
 fn filter_from(ctx: &Ctx, a: &Value) -> Result<Filter> {
@@ -265,6 +281,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             }
             v["setup_completed"] = json!(ctx.cfg.setup.completed_at.is_some());
             v["autonomy_max_tier"] = json!(ctx.cfg.agents.auto_clean_max_tier);
+            v["mcp_allow_elevation"] = json!(ctx.cfg.agents.mcp_allow_elevation);
             v["safety"] = json!(ctx.cfg.safety);
             Ok(v)
         }
@@ -324,9 +341,13 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                 None => ops::report(ctx, false, ScanOptions::default())?,
             };
             let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
-            let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
+            let raw_approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
+            let approved = mcp_approved(ctx, a);
             let mode = mode_from(a);
             if mode > RiskLevel::Standard && !approved && !dry {
+                if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
+                    return Ok(elevation_blocked(&format!("clean mode `{}`", mode.as_str())));
+                }
                 return Ok(json!({"status": "needs_approval", "message": format!("mode `{}` needs approved_by_user: true after the user explicitly agreed to it", mode.as_str())}));
             }
             let items = if let Some(keys) = &id_keys {
@@ -342,6 +363,9 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             let limit = ctx.cfg.agents.auto_clean_max_tier;
             let needs: Vec<&crate::model::Item> = items.iter().filter(|i| i.tier.rank() > limit.rank()).collect();
             if !dry && !needs.is_empty() && !approved {
+                if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
+                    return Ok(elevation_blocked(&format!("cleaning items above `{}`", limit.as_str())));
+                }
                 return Ok(json!({
                     "status": "needs_approval",
                     "message": format!("{} above the autonomy tier `{}`. Show them to the user; call again with approved_by_user: true only after they approve.", if needs.len() == 1 { "1 item is".to_string() } else { format!("{} items are", needs.len()) }, limit.as_str()),
@@ -439,7 +463,11 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             };
             ops::check_config(&ctx.cfg, &cfg, &ctx.cat)?;
             let loosened = crate::safety::loosens_with(&ctx.cfg, &cfg, &ctx.cat);
-            if !loosened.is_empty() && !a.get("approved_by_user").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let raw_approved = a.get("approved_by_user").and_then(|x| x.as_bool()).unwrap_or(false);
+            if !loosened.is_empty() && !mcp_approved(ctx, a) {
+                if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
+                    return Ok(elevation_blocked("loosening configuration"));
+                }
                 return Ok(json!({"status": "needs_approval", "message": format!("Not changed. This {} and lets poo clean more without asking; call again with approved_by_user: true after the user agrees.", loosened.join(", "))}));
             }
             cfg.save()?;
@@ -462,8 +490,12 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     let ids: Vec<String> = a.get("ids").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                     let days = a.get("older_than_days").and_then(|v| v.as_u64()).map(|d| d as u32);
                     let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let raw_approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let approved = mcp_approved(ctx, a);
                     if !dry && !approved {
+                        if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
+                            return Ok(elevation_blocked("pruning backups"));
+                        }
                         let preview = serde_json::to_value(crate::backup::prune(&ids, days, false, true))?;
                         return Ok(json!({"status": "needs_approval", "message": "Not pruned. Backups are the only copy of what poo saved before cleaning, and pruning is permanent. Show the user this list and call again with approved_by_user: true once they agree.", "would_prune": preview}));
                     }
@@ -527,7 +559,8 @@ fn catalog(ctx: &Ctx, a: &Value) -> Value {
 fn schedules_tool(ctx: &mut Ctx, a: &Value) -> Result<Value> {
     use crate::schedule as sch;
     let action = s(a, "action").unwrap_or_else(|| "list".into());
-    let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
+    let raw_approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
+    let approved = mcp_approved(ctx, a);
     let list_of = |k: &str| -> Vec<String> {
         a.get(k).and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
     };
@@ -566,6 +599,9 @@ fn schedules_tool(ctx: &mut Ctx, a: &Value) -> Result<Value> {
             }
             sch::validate(&x, &ctx.cat)?;
             if !approved {
+                if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
+                    return Ok(elevation_blocked("adding a schedule"));
+                }
                 return schedule_preview(ctx, &x);
             }
             let mut cfg = ctx.cfg.clone();
@@ -578,7 +614,19 @@ fn schedules_tool(ctx: &mut Ctx, a: &Value) -> Result<Value> {
             if !ctx.cfg.schedule.iter().any(|y| y.id == id) {
                 return Err(anyhow!("no schedule `{}`", id));
             }
+            if (action == "remove" || action == "disable") && !approved {
+                if !ctx.cfg.agents.mcp_allow_elevation {
+                    return Ok(elevation_blocked(&format!("{} schedule `{}`", action, id)));
+                }
+                return Ok(json!({
+                    "status": "needs_approval",
+                    "message": format!("Not changed. {} schedule `{}` requires approved_by_user: true after the user agrees.", action, id),
+                }));
+            }
             if action == "enable" && !approved {
+                if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
+                    return Ok(elevation_blocked("enabling a schedule"));
+                }
                 let x = ctx.cfg.schedule.iter().find(|y| y.id == id).cloned().unwrap();
                 return schedule_preview(ctx, &x);
             }
@@ -595,6 +643,9 @@ fn schedules_tool(ctx: &mut Ctx, a: &Value) -> Result<Value> {
             let x = ctx.cfg.schedule.iter().find(|y| y.id == id).cloned().ok_or_else(|| anyhow!("no schedule `{}`", id))?;
             let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
             if !dry && !approved {
+                if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
+                    return Ok(elevation_blocked("running a schedule"));
+                }
                 let preview = serde_json::to_value(sch::run(ctx, &x, true)?)?;
                 return Ok(json!({"status": "needs_approval", "message": format!("Not run. Running schedule {} now deletes what it lists below; call again with approved_by_user: true after the user agrees.", x.id), "would_clean": preview}));
             }

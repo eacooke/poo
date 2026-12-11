@@ -42,6 +42,15 @@ pub fn dir() -> PathBuf {
     state_dir().join("backups")
 }
 
+#[cfg(unix)]
+fn restrict_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn restrict_mode(_path: &Path, _mode: u32) {}
+
 /// Creates a new, empty dated folder for one backup: backups/2026-11-15/194407-label.
 /// Two worktrees with the same name cleaned in the same second get -2, -3... so one
 /// backup never lands in (or fails on) another's folder.
@@ -50,13 +59,20 @@ pub fn new_folder(label: &str) -> std::io::Result<PathBuf> {
     let (date, time) = stamp.split_once('T').unwrap_or((&stamp, ""));
     let time: String = time.chars().filter(|c| c.is_ascii_digit()).collect();
     let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
-    let parent = dir().join(date);
+    let root = dir();
+    std::fs::create_dir_all(&root)?;
+    restrict_mode(&root, 0o700);
+    let parent = root.join(date);
     std::fs::create_dir_all(&parent)?;
+    restrict_mode(&parent, 0o700);
     let base = format!("{}-{}", time, safe);
     for n in 1u32.. {
         let path = if n == 1 { parent.join(&base) } else { parent.join(format!("{}-{}", base, n)) };
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => {
+                restrict_mode(&path, 0o700);
+                return Ok(path);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => continue,
             Err(e) => return Err(e),
         }
@@ -115,8 +131,12 @@ pub fn record(mut b: Backup) -> Result<Backup> {
         // The folder too: two backups of one worktree in the same second differ only there.
         b.id = short_hash(&format!("{}|{}|{}|{:?}|{:?}", b.kind, b.source, b.at, b.r#ref, b.path));
     }
-    std::fs::create_dir_all(dir())?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(index_path())?;
+    let root = dir();
+    std::fs::create_dir_all(&root)?;
+    restrict_mode(&root, 0o700);
+    let idx = index_path();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&idx)?;
+    restrict_mode(&idx, 0o600);
     let mut line = serde_json::to_vec(&b)?;
     line.push(b'\n');
     f.write_all(&line)?;

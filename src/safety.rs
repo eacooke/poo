@@ -193,6 +193,9 @@ pub fn loosens(old: &Config, new: &Config) -> Vec<String> {
     };
     tier("safety.auto_max_tier", old.safety.auto_tier(), new.safety.auto_tier(), &mut out);
     tier("agents.auto_clean_max_tier", old.agents.auto_clean_max_tier, new.agents.auto_clean_max_tier, &mut out);
+    if new.agents.mcp_allow_elevation && !old.agents.mcp_allow_elevation {
+        out.push("turns on agents.mcp_allow_elevation".into());
+    }
     for (key, a, b) in [("safety.keep", &old.safety.keep, &new.safety.keep), ("safety.check_first", &old.safety.check_first, &new.safety.check_first)] {
         for e in a.iter().filter(|e| !b.contains(e)) {
             out.push(format!("removes {} from {}", e, key));
@@ -442,6 +445,8 @@ mod tests {
         assert!(!with(&|c| c.backup.rescue_branches = false).is_empty());
         assert!(!with(&|c| c.backup.stash_dirty = false).is_empty());
         assert!(!with(&|c| c.hooks.remove_landed_worktrees = true).is_empty());
+        assert!(!old.agents.mcp_allow_elevation);
+        assert!(!with(&|c| c.agents.mcp_allow_elevation = true).is_empty());
         let mut d = old.clone();
         d.disabled_rules.push("rust.target".into());
         assert!(loosens_with(&old, &d, &cat).is_empty());

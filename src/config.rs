@@ -53,6 +53,10 @@ pub struct ProjectConfig {
 pub struct AgentsConfig {
     /// Highest tier an agent may clean through MCP without `approved_by_user`.
     pub auto_clean_max_tier: Tier,
+    /// Whether MCP callers may pass `approved_by_user: true` to bypass `auto_clean_max_tier`,
+    /// use `in-use`/`dangerous` clean modes, loosen config, manage schedules, or prune backups.
+    /// Off by default so autonomous agents cannot self-approve elevated actions over MCP.
+    pub mcp_allow_elevation: bool,
     /// Terminal app terminal launchers open (Terminal, iTerm, Ghostty, Warp...).
     pub terminal_app: String,
     /// Launcher `poo ask` uses when none is named.
@@ -61,7 +65,12 @@ pub struct AgentsConfig {
 
 impl Default for AgentsConfig {
     fn default() -> Self {
-        Self { auto_clean_max_tier: Tier::Cold, terminal_app: "Terminal".into(), default_launcher: None }
+        Self {
+            auto_clean_max_tier: Tier::Cold,
+            mcp_allow_elevation: false,
+            terminal_app: "Terminal".into(),
+            default_launcher: None,
+        }
     }
 }
 
@@ -430,6 +439,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("safety.check_first", "Cleaned only when someone picks them: never by schedules, the guard, agent hooks, or agents without your approval. Same forms as safety.keep."),
     ("safety.disposable", "Not in use as soon as nothing is using it right now, no waiting for days. Never overrides data, kept items, protected projects or check-first rules. Same forms as safety.keep."),
     ("agents.auto_clean_max_tier", "Highest tier an agent may clean through MCP without asking (default cold)."),
+    ("agents.mcp_allow_elevation", "Allow MCP callers to pass approved_by_user: true for elevated clean modes, tiers above auto_clean_max_tier, config loosening, schedule writes, or backup pruning (default off)."),
     ("scan.pace", "relaxed | default | eager: scales every warm and idle window below, rules' own included (x2, x1, x0.5)."),
     ("scan.hot_minutes", "Used this many minutes ago or less counts as active now: no plan cleans it (default 60)."),
     ("scan.warm_days", "Unused this many days counts as unused (default 7, rules can override)."),
