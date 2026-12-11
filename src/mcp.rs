@@ -597,7 +597,7 @@ fn schedules_tool(ctx: &mut Ctx, a: &Value) -> Result<Value> {
                 let v = list_of(k);
                 if !v.is_empty() { *f = v; }
             }
-            sch::validate(&x, &ctx.cat)?;
+            sch::validate_against_disk(&x, &ctx.cat)?;
             if !approved {
                 if raw_approved && !ctx.cfg.agents.mcp_allow_elevation {
                     return Ok(elevation_blocked("adding a schedule"));

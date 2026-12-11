@@ -99,7 +99,7 @@ pub const BUILD_TOOLS: &[&str] = &[
     "xcodebuild", "swift-build", "swift-frontend", "swift-test", "swift-driver", "swiftc",
     "cargo", "rustc", "clippy-driver", "cargo-nextest", "clang", "clang++", "cc", "c++", "ld",
     "ld64", "lld", "gradlew", "mvn", "make", "gmake", "ninja", "cmake", "bazel", "buck2", "zig",
-    "tsc", "esbuild", "webpack", "rollup", "vite", "turbo", "nx", "next-server", "pod",
+    "tsc", "esbuild", "webpack", "rollup", "vite", "vitest", "jest", "metro", "turbo", "nx", "next", "next-server", "pod",
     "carthage", "flutter", "dart", "dotnet", "msbuild", "mix", "pip", "uv", "poetry", "go",
     "xcrun", "ibtool", "actool", "codesign", "lipo", "docker-buildx", "pnpm", "yarn", "npm",
     // Usually run by an interpreter; poo finds them in its arguments.
@@ -110,7 +110,7 @@ pub const BUILD_TOOLS: &[&str] = &[
 /// Build tools that run anything (make targets, task graphs, lanes): they keep their whole
 /// checkout in use. Code, not rules, so no mod can scope them.
 pub const ALWAYS_WIDE: &[&str] = &[
-    "make", "gmake", "ninja", "bazel", "buck2", "turbo", "nx", "docker-buildx", "fastlane",
+    "make", "gmake", "ninja", "bazel", "buck2", "turbo", "nx", "vitest", "jest", "metro", "docker-buildx", "fastlane",
     "maturin", "meson", "ar",
 ];
 

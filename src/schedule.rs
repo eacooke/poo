@@ -21,6 +21,23 @@ pub const LABEL: &str = "com.morajabi.poo.scheduler";
 /// How often launchd wakes the scheduler (the agent's `StartInterval`).
 pub const TICK_SECS: i64 = 900;
 
+/// Free-space floor below which a low-disk guard may escalate to in-use (`warm`) items:
+/// 20 GB, or 5% of the volume on drives smaller than 400 GB. Above this floor, scheduled
+/// runs never delete items in use — they clean unused items and notify instead.
+pub const CRITICAL_FREE_BYTES: u64 = 20_000_000_000;
+
+pub fn critical_free_floor(disk_total: u64) -> u64 {
+    if disk_total > 0 {
+        (disk_total / 20).min(CRITICAL_FREE_BYTES)
+    } else {
+        CRITICAL_FREE_BYTES
+    }
+}
+
+pub fn is_critically_low(free: u64, disk_total: u64) -> bool {
+    free < critical_free_floor(disk_total)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunRecord {
     pub at: i64,
@@ -149,6 +166,53 @@ pub fn validate(s: &Schedule, cat: &Catalog) -> Result<()> {
         parse_amount(v, 1_000_000_000_000)?;
     }
     Ok(())
+}
+
+/// Validates a schedule against a specific disk's capacity and current free space.
+/// Refuses thresholds that exceed disk capacity, invert target/trigger, or set
+/// `when_free_below` above current free space (which would fire on every tick).
+pub fn validate_for_disk(s: &Schedule, cat: &Catalog, disk_total: u64, disk_free: u64) -> Result<()> {
+    validate(s, cat)?;
+    if disk_total == 0 {
+        return Ok(());
+    }
+    let below = match &s.when_free_below {
+        Some(v) => Some(parse_amount(v, disk_total)?),
+        None => None,
+    };
+    let target = match &s.target_free {
+        Some(v) => Some(parse_amount(v, disk_total)?),
+        None => None,
+    };
+    if let Some(b) = below {
+        if b >= disk_total {
+            bail!("when_free_below ({}) must be smaller than the disk's capacity ({})", bytes(b), bytes(disk_total));
+        }
+        if b > disk_free {
+            bail!(
+                "when_free_below ({}) is above current free space ({}); this schedule would fire on every tick. Pick a lower threshold or free space first",
+                bytes(b),
+                bytes(disk_free)
+            );
+        }
+    }
+    if let Some(t) = target {
+        if t >= disk_total {
+            bail!("target_free ({}) must be smaller than the disk's capacity ({})", bytes(t), bytes(disk_total));
+        }
+        if let Some(b) = below {
+            if t < b {
+                bail!("target_free ({}) must be at least when_free_below ({})", bytes(t), bytes(b));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a schedule against the live boot volume at creation time.
+pub fn validate_against_disk(s: &Schedule, cat: &Catalog) -> Result<()> {
+    let disk = crate::fsutil::disk_info(&crate::util::home());
+    validate_for_disk(s, cat, disk.total, disk.free)
 }
 
 /// When a schedule is due (unix time); a tick at or after it runs the schedule. `last` is its
@@ -497,6 +561,70 @@ pub fn busy_message() -> String {
     Busy { holder: holder().unwrap_or_default(), waited: 0, cancelled: false }.message()
 }
 
+#[derive(Debug, Clone)]
+pub struct SelectedPlan {
+    pub plan: crate::plan::PlanResult,
+    pub cap: Tier,
+    pub escalated: bool,
+    pub escalation_deferred: bool,
+    pub critical_floor: u64,
+}
+
+/// Selects the items a scheduled run may clean. Never escalates into `Tier::Warm` (in-use)
+/// items unless projected free space after unused cleanup is still below the critical floor
+/// (`critical_free_floor`: <20 GB or <5% on small drives).
+pub fn select_plan(ctx: &Ctx, report: &crate::model::Report, s: &Schedule) -> Result<SelectedPlan> {
+    let disk_total = report.disk.total;
+    let target = match &s.target_free {
+        Some(t) => Some(parse_amount(t, disk_total)?.saturating_sub(report.disk.free)),
+        None => None,
+    };
+    let filter = Filter {
+        buckets: s.buckets.clone(),
+        exclude_buckets: s.exclude_buckets.clone(),
+        tags: s.tags.clone(),
+        exclude_tags: s.exclude_tags.clone(),
+        ..Default::default()
+    };
+    // Schedules and the guard clean no further than `safety.auto_max_tier`, whatever the plan
+    // says: what nothing is using goes first, and items in use stay.
+    let mut cap = ctx.cfg.safety.auto_tier();
+    let adm = |t: Tier| crate::plan::Admission { mode: RiskLevel::Standard, max_tier: Some(t), ..Default::default() };
+    let mut plan = crate::ops::make_plan(ctx, report, &s.plan, target, &filter, adm(cap))?;
+    let mut escalated = false;
+    let mut escalation_deferred = false;
+    let critical_floor = critical_free_floor(disk_total);
+
+    if let (Some(below), true) = (&s.when_free_below, cap.rank() < Tier::Warm.rank()) {
+        let threshold = parse_amount(below, disk_total)?;
+        let projected_free = report.disk.free.saturating_add(plan.bytes);
+        if projected_free < threshold {
+            let wider = crate::ops::make_plan(ctx, report, &s.plan, target, &filter, adm(Tier::Warm))?;
+            if wider.bytes > plan.bytes {
+                if is_critically_low(projected_free, disk_total) {
+                    plan = wider;
+                    cap = Tier::Warm;
+                    escalated = true;
+                } else {
+                    escalation_deferred = true;
+                }
+            }
+        }
+    }
+    if let Some(m) = &s.max_bytes {
+        let max_cap = parse_amount(m, disk_total)?;
+        let mut sum = 0;
+        plan.items.retain(|i| {
+            if sum + i.total_bytes > max_cap {
+                return false;
+            }
+            sum += i.total_bytes;
+            true
+        });
+    }
+    Ok(SelectedPlan { plan, cap, escalated, escalation_deferred, critical_floor })
+}
+
 /// Runs one schedule now. `dry_run` previews without deleting.
 pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     let dry_run = dry_run || crate::clean::read_only();
@@ -519,51 +647,10 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     };
     // Always rescan (from the journal when possible): never act on an old picture of the disk.
     let report = crate::scan::scan_auto_saved(&ctx.cfg, &ctx.cat, &ScanOptions::default())?;
-    let target = match &s.target_free {
-        Some(t) => Some(parse_amount(t, disk.total)?.saturating_sub(report.disk.free)),
-        None => None,
-    };
-    let filter = Filter {
-        buckets: s.buckets.clone(),
-        exclude_buckets: s.exclude_buckets.clone(),
-        tags: s.tags.clone(),
-        exclude_tags: s.exclude_tags.clone(),
-        ..Default::default()
-    };
-    // Schedules and the guard clean no further than `safety.auto_max_tier`, whatever the plan
-    // says: what nothing is using goes first, and items in use stay.
-    let mut cap = ctx.cfg.safety.auto_tier();
-    let adm = |t: Tier| crate::plan::Admission { mode: RiskLevel::Standard, max_tier: Some(t), ..Default::default() };
-    let mut plan = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(cap))?;
-    // Unless that is not enough: a guard still below its trigger after cleaning everything up
-    // to the cap is a disk about to fill, and builds failing for lack of space cost more than
-    // rebuilding caches. Then the plan goes on, least regret first, as far as it allows.
-    let mut escalated = false;
-    if let (Some(below), true) = (&s.when_free_below, cap.rank() < Tier::Warm.rank()) {
-        let threshold = parse_amount(below, disk.total)?;
-        if report.disk.free + plan.bytes < threshold {
-            let wider = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(Tier::Warm))?;
-            if wider.bytes > plan.bytes {
-                plan = wider;
-                cap = Tier::Warm;
-                escalated = true;
-            }
-        }
-    }
-    if let Some(m) = &s.max_bytes {
-        let cap = parse_amount(m, disk.total)?;
-        let mut sum = 0;
-        plan.items.retain(|i| {
-            if sum + i.total_bytes > cap {
-                return false;
-            }
-            sum += i.total_bytes;
-            true
-        });
-    }
+    let selected = select_plan(ctx, &report, s)?;
     let mut opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
-    opts.max_tier = Some(cap);
-    let res = clean::clean(&plan.items, &ctx.cat, &opts);
+    opts.max_tier = Some(selected.cap);
+    let res = clean::clean(&selected.plan.items, &ctx.cat, &opts);
     let mut report = report;
     if !dry_run {
         crate::ops::forget_cleaned(ctx, &mut report, &res);
@@ -577,8 +664,18 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         failed: res.failed,
         free_after: res.disk_free_after,
         message: res.read_only.clone().or_else(|| res.snapshot_note.clone()).unwrap_or_else(|| {
-            if escalated {
-                format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", s.when_free_below.as_deref().unwrap_or_default())
+            if selected.escalated {
+                format!(
+                    "critically low disk (below {}); also cleaned items in use",
+                    bytes(selected.critical_floor)
+                )
+            } else if selected.escalation_deferred {
+                format!(
+                    "still below {} after cleaning unused items, but {} free is above the {} critical floor; skipped in-use items",
+                    s.when_free_below.as_deref().unwrap_or_default(),
+                    bytes(res.disk_free_after),
+                    bytes(selected.critical_floor)
+                )
             } else {
                 String::new()
             }
@@ -610,9 +707,13 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
                 done.push((s.id.clone(), rec));
             }
             Ok(rec) => {
-                log_line(&format!("{}: {} freed {} ({} cleaned, {} skipped, {} failed)", s.id, rec.status, bytes(rec.freed_bytes), rec.cleaned, rec.skipped, rec.failed));
-                if s.notify && ctx.cfg.app.notify_cleans && rec.status == "ran" && rec.freed_bytes > 0 {
-                    notify("poo", &format!("{} freed {}. {} free now.", s.id, bytes(rec.freed_bytes), bytes(rec.free_after)));
+                log_line(&format!("{}: {} freed {} ({} cleaned, {} skipped, {} failed){}", s.id, rec.status, bytes(rec.freed_bytes), rec.cleaned, rec.skipped, rec.failed, if rec.message.is_empty() { String::new() } else { format!(" — {}", rec.message) }));
+                if s.notify && ctx.cfg.app.notify_cleans && rec.status == "ran" {
+                    if rec.message.contains("skipped in-use items") {
+                        notify("poo", &format!("{}: {}", s.id, rec.message));
+                    } else if rec.freed_bytes > 0 {
+                        notify("poo", &format!("{} freed {}. {} free now.", s.id, bytes(rec.freed_bytes), bytes(rec.free_after)));
+                    }
                 }
                 if records(prev.as_ref(), &rec) {
                     state.last_run.insert(s.id.clone(), rec.clone());
@@ -630,4 +731,140 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
     }
     save_state(&state);
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Action, ActionKind, Cost, DiskInfo, Item, Report};
+
+    fn test_item(id: &str, path: &std::path::Path, bytes: u64, tier: Tier) -> Item {
+        std::fs::create_dir_all(path).unwrap();
+        Item {
+            id: id.into(),
+            path: path.to_string_lossy().to_string(),
+            name: id.into(),
+            rule: "node.modules".into(),
+            bucket: "deps".into(),
+            group: "Node.js".into(),
+            tags: vec![],
+            bytes,
+            total_bytes: bytes,
+            frees: bytes,
+            files: 100,
+            last_used: Some(now()),
+            tier,
+            cost: Cost::Rebuild,
+            reasons: vec![],
+            rebuild: Some("pnpm install".into()),
+            project: None,
+            repo: None,
+            agent: None,
+            action: Action { kind: ActionKind::Delete, command: None },
+            risks: vec![],
+            safeguards: vec![],
+            children: vec![],
+            meta: BTreeMap::new(),
+            report_only: false,
+            recommend: None,
+        }
+    }
+
+    fn test_report(total: u64, free: u64, items: Vec<Item>) -> Report {
+        Report {
+            schema: 1,
+            version: crate::VERSION.into(),
+            scanned_at: now(),
+            duration_ms: 10,
+            disk: DiskInfo { total, free, used: total.saturating_sub(free) },
+            roots: vec![],
+            total_bytes: items.iter().map(|i| i.bytes).sum(),
+            buckets: vec![],
+            plans: vec![],
+            projects: vec![],
+            items,
+            warnings: vec![],
+            detected: vec![],
+            rule_hits: BTreeMap::new(),
+            report_only_bytes: 0,
+            growth: None,
+        }
+    }
+
+    fn guard_schedule(below: &str, target: &str) -> Schedule {
+        Schedule {
+            id: "guard".into(),
+            plan: "emergency".into(),
+            every: "30m".into(),
+            at: None,
+            when_free_below: Some(below.into()),
+            target_free: Some(target.into()),
+            max_bytes: None,
+            buckets: vec![],
+            exclude_buckets: vec![],
+            tags: vec![],
+            exclude_tags: vec![],
+            enabled: true,
+            notify: true,
+        }
+    }
+
+    #[test]
+    fn unreachable_target_preserves_in_use_items() {
+        let cfg = Config::default();
+        let cat = crate::catalog::load(&cfg);
+        let ctx = Ctx { cfg, cat, allowed_roots: vec![] };
+        let tmp = std::env::temp_dir().join(format!("poo-sched-test-1-{}", std::process::id()));
+        let tb2 = 2_000_000_000_000u64;
+        let free = 514_000_000_000u64;
+        let cold = test_item("stale-cache", &tmp.join("stale-cache"), 2_000_000_000, Tier::Cold);
+        let warm = test_item("active-node-modules", &tmp.join("wt-1/node_modules"), 3_000_000_000, Tier::Warm);
+        let report = test_report(tb2, free, vec![cold, warm]);
+        let sched = guard_schedule("900G", "1100G");
+
+        let selected = select_plan(&ctx, &report, &sched).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!selected.escalated, "must not escalate to in-use items above critical floor");
+        assert!(selected.escalation_deferred, "should record deferred escalation for notification");
+        assert_eq!(selected.cap, Tier::Idle);
+        assert!(selected.plan.items.iter().any(|i| i.id == "stale-cache"));
+        assert!(selected.plan.items.iter().all(|i| i.id != "active-node-modules"), "in-use node_modules must survive");
+    }
+
+    #[test]
+    fn critically_low_disk_allows_escalation() {
+        let cfg = Config::default();
+        let cat = crate::catalog::load(&cfg);
+        let ctx = Ctx { cfg, cat, allowed_roots: vec![] };
+        let tmp = std::env::temp_dir().join(format!("poo-sched-test-2-{}", std::process::id()));
+        let tb2 = 2_000_000_000_000u64;
+        let free = 10_000_000_000u64; // 10 GB < 20 GB critical floor
+        let warm = test_item("active-node-modules", &tmp.join("wt-1/node_modules"), 3_000_000_000, Tier::Warm);
+        let report = test_report(tb2, free, vec![warm]);
+        let sched = guard_schedule("250G", "300G");
+
+        let selected = select_plan(&ctx, &report, &sched).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(selected.escalated);
+        assert!(!selected.escalation_deferred);
+        assert_eq!(selected.cap, Tier::Warm);
+        assert!(selected.plan.items.iter().any(|i| i.id == "active-node-modules"));
+    }
+
+    #[test]
+    fn validate_for_disk_rejects_bad_thresholds() {
+        let cfg = Config::default();
+        let cat = crate::catalog::load(&cfg);
+        let tb2 = 2_000_000_000_000u64;
+        let free = 514_000_000_000u64;
+
+        // Above current free space -> refused
+        assert!(validate_for_disk(&guard_schedule("900G", "1100G"), &cat, tb2, free).is_err());
+        // Target above disk capacity -> refused
+        assert!(validate_for_disk(&guard_schedule("250G", "2500G"), &cat, tb2, free).is_err());
+        // Target below trigger -> refused
+        assert!(validate_for_disk(&guard_schedule("300G", "250G"), &cat, tb2, free).is_err());
+        // Sane emergency brake below current free space -> accepted
+        assert!(validate_for_disk(&guard_schedule("250G", "300G"), &cat, tb2, free).is_ok());
+    }
 }

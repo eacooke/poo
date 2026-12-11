@@ -2428,7 +2428,7 @@ fn schedule_cmd(ctx: &mut Ctx, out: &Out, cmd: ScheduleCmd) -> R {
             if !tag.is_empty() { s.tags = tag; }
             if !exclude_tag.is_empty() { s.exclude_tags = exclude_tag; }
             if no_notify { s.notify = false; }
-            sch::validate(&s, &ctx.cat).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
+            sch::validate_against_disk(&s, &ctx.cat).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
             if !yes && poo::agent::agent_context().is_some() {
                 agent_gate(false, schedule_summary(ctx, &s))?;
             }
